@@ -316,7 +316,6 @@ jobs:
             --label clap-update \
             --body-file "$RUNNER_TEMP/out/pr-body.md"
 
-      # Runs on re-runs too, so a refreshed branch gets re-validated.
       - name: Dispatch validation
         shell: bash
         run: |
