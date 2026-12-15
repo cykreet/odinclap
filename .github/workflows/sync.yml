@@ -47,40 +47,73 @@ jobs:
       # if they don't match, we assume there's a new version to pull.
       # it probably isn't ideal to only get the latest version on each workflow run
       # but clap releases are usually a few weeks apart, so we *shouldn't* miss any
-      - name: Check tracked version
-        id: version
+      # - name: Check tracked version
+      #   id: version
+      #   shell: bash
+      #   run: |
+      #     set -euo pipefail
+
+      #     latest_local_tag="$(
+      #       curl -fsSL \
+      #         -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+      #         "https://api.github.com/repos/cykreet/odinclap/tags?per_page=100" |
+      #         jq -r '.[].name' |
+      #         grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
+      #         sort -V |
+      #         tail -n1
+      #     )"
+
+      #     if [[ -z "$latest_local_tag" ]]; then
+      #       echo "Could not determine latest local repo tag" >&2
+      #       exit 1
+      #     fi
+
+      #     latest="${{ steps.latest.outputs.tag }}"
+
+      #     echo "Tracked: $latest_local_tag"
+      #     echo "Latest:  $latest"
+
+      #     if [[ "$latest_local_tag" == "$latest" ]]; then
+      #       echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+      #     else
+      #       echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+      #     fi
+
+      - name: Check existing branches
+        id: branches
+        # if: steps.version.outputs.up_to_date == 'false'
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.latest.outputs.tag }}
         run: |
           set -euo pipefail
 
-          latest_local_tag="$(
+          # matching-refs does a prefix match, so `1.2.11` also returns
+          # `1.2.11-candidate` (and unfortunately `1.2.110`), which is why
+          # we filter again below for an exact match or `<version>-*`
+          existing="$(
             curl -fsSL \
-              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-              "https://api.github.com/repos/cykreet/odinclap/tags?per_page=100" |
-              jq -r '.[].name' |
-              grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
-              sort -V |
-              tail -n1
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/cykreet/odinclap/git/matching-refs/heads/${VERSION}?per_page=100" |
+              jq -r --arg v "$VERSION" '
+                .[].ref
+                | ltrimstr("refs/heads/")
+                | select(. == $v or startswith($v + "-"))
+              '
           )"
 
-          if [[ -z "$latest_local_tag" ]]; then
-            echo "Could not determine latest local repo tag" >&2
-            exit 1
-          fi
-
-          latest="${{ steps.latest.outputs.tag }}"
-
-          echo "Tracked: $latest_local_tag"
-          echo "Latest:  $latest"
-
-          if [[ "$latest_local_tag" == "$latest" ]]; then
-            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+          if [[ -n "$existing" ]]; then
+            echo "Branch(es) already exist for $VERSION, skipping:"
+            echo "$existing"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "No existing branch for $VERSION"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout CLAP headers
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         uses: actions/checkout@v7
         with:
           repository: free-audio/clap
@@ -91,23 +124,23 @@ jobs:
           path: clap
 
       - name: Setup Odin
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         uses: laytan/setup-odin@v2
         with:
           release: latest
 
       - name: Install libclang
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Configure libclang
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         run: |
           sudo ln -s libclang-18.so.1 /lib/x86_64-linux-gnu/libclang.so
         working-directory: /lib/x86_64-linux-gnu
 
       - name: Build odin-c-bindgen
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
@@ -122,7 +155,7 @@ jobs:
           mv bindgen.bin ../bin/bindgen.bin
 
       - name: Generate bindings
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
@@ -135,7 +168,7 @@ jobs:
           ./bin/bindgen.bin ./bindings/draft.bindgen.sjson
 
       - name: Prepare generated output
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
@@ -148,9 +181,30 @@ jobs:
 
           echo "${{ steps.latest.outputs.tag }}" > /tmp/clap-output/TRACKED_VERSION
 
-      - name: Create version branch
-        if: steps.version.outputs.up_to_date == 'false'
+      - name: Find previous version branch
+        id: previous
+        if: steps.branches.outputs.existing == 'false'
         shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ steps.latest.outputs.tag }}"
+          previous="$(
+            { git ls-remote --heads origin | sed 's|.*refs/heads/||'; echo "$tag"; } \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -uV \
+              | awk -v tag="$tag" '$0 == tag { exit } { prev = $0 } END { print prev }' \
+              || true
+          )"
+
+          echo "Previous version branch: ${previous:-<none>}"
+          echo "branch=$previous" >> "$GITHUB_OUTPUT"
+
+      - name: Create version branch
+        if: steps.branches.outputs.exists == 'false'
+        shell: bash
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.branch }}
         run: |
           set -euo pipefail
 
@@ -164,19 +218,34 @@ jobs:
             exit 0
           fi
 
-          git checkout --orphan "$tag"
-          git rm -rf . 2>/dev/null || true
+          if [ -n "$PREVIOUS" ]; then
+            echo "Creating $tag from $PREVIOUS"
+            git fetch origin "+refs/heads/$PREVIOUS:refs/remotes/origin/$PREVIOUS"
 
-          git checkout main -- .github test
+            # -f: untracked bindgen output in the workspace would otherwise block checkout
+            git checkout -f -B "$tag" "origin/$PREVIOUS"
+            git clean -ffdx
 
-          cp -r /tmp/clap-output/. .
+            # Keep workflows/tests current with main
+            git rm -rf --ignore-unmatch -q .github test
+            git checkout main -- .github test
+            if ! git diff --cached --quiet; then
+              git commit -m "Sync .github and test from main for $tag"
+            fi
+          else
+            echo "No previous version branch found; starting a new orphan branch"
+            git checkout --orphan "$tag"
+            git rm -rf . 2>/dev/null || true
+            git clean -ffdx
 
-          git add -A
-          git commit -m "Initialize CLAP $tag"
+            git checkout main -- .github test
+            git commit -m "Initialize CLAP $tag"
+          fi
+
           git push origin "$tag"
 
       - name: Create candidate branch
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -202,7 +271,7 @@ jobs:
           git push --force origin "$candidate"
 
       - name: Create pull request
-        if: steps.version.outputs.up_to_date == 'false'
+        if: steps.branches.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
