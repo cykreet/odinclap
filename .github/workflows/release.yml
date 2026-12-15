@@ -2,75 +2,99 @@ name: Tag release
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: CLAP version to tag (must match TRACKED_VERSION on trunk)
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: clap-release
+  cancel-in-progress: false
+
 jobs:
-  tag:
-    runs-on: ubuntu-latest
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Checkout
+      - name: Checkout trunk
         uses: actions/checkout@v7
         with:
+          ref: trunk
           fetch-depth: 0
 
-      - name: Read version
-        id: version
+      - name: Verify trunk tip is this version
+        shell: bash
         run: |
-          version="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
 
-      - name: Check tag doesn't already exist
-        id: check
-        run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$version" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$VERSION' is not a plain X.Y.Z version"
+            exit 1
           fi
 
-      - name: Clean bindings 
-        if: steps.check.outputs.exists == 'false'
-        run: |
-          rm -rf ./test ./.github
-    
+          tracked="$(tr -d '[:space:]' < TRACKED_VERSION)"
+          if [[ "$tracked" != "$VERSION" ]]; then
+            echo "::error::trunk is at CLAP $tracked, not $VERSION. Is the PR merged, and has no newer one landed since?"
+            exit 1
+          fi
+
       - name: Create and push tag
-        if: steps.check.outputs.exists == 'false'
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          set -euo pipefail
 
-          version="${{ steps.version.outputs.version }}"
-          branch="$GITHUB_REF_NAME"
+          tip="$(git rev-parse HEAD)"
 
-          git add -A
-          git commit -m "Bindings for CLAP ${{ steps.version.outputs.version }}"
-          git tag -a "${{ steps.version.outputs.version }}" \
-            -m "Bindings for CLAP ${{ steps.version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            tagged="$(git rev-parse "refs/tags/$VERSION^{commit}")"
+            if [[ "$tagged" != "$tip" ]]; then
+              echo "::error::Tag $VERSION already exists on a different commit ($tagged)"
+              exit 1
+            fi
+            echo "Tag $VERSION already exists on the trunk tip"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          git push --atomic origin \
-            "HEAD:refs/heads/$branch" \
-            "refs/tags/$version"
-
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            git tag -a "$VERSION" -m "Bindings for CLAP $VERSION" "$tip"
+            git push origin "refs/tags/$VERSION"
+          fi
 
       - name: Create GitHub release
-        if: steps.check.outputs.exists == 'false'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.version.outputs.version }}
-          target_commitish: ${{ steps.version.outputs.sha }}
-          name: ${{ steps.version.outputs.version }}
-          body: |
-            Odin bindings generated against CLAP ${{ steps.version.outputs.version }}.
-
-            https://github.com/free-audio/clap/releases/tag/${{ steps.version.outputs.version }}
-
-      - name: Delete candidate branch
+        shell: bash
         run: |
-          version="${{ steps.version.outputs.version }}"
-          branch="${version}-candidate"
+          set -euo pipefail
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists"
+            exit 0
+          fi
+
+          gh release create "$VERSION" \
+            --verify-tag \
+            --title "$VERSION" \
+            --notes "Odin bindings generated against CLAP $VERSION.
+
+          https://github.com/free-audio/clap/trunk/tag/$VERSION"
+
+      - name: Delete update branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          branch="clap-update/$VERSION"
 
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
             git push origin --delete "$branch"

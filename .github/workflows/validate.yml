@@ -1,27 +1,69 @@
 name: Validate
 
 on:
-  pull_request:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CLAP version whose clap-update/<version> branch to validate
+        required: true
+        type: string
 
 permissions:
   contents: read
   pull-requests: write
+  statuses: write
+
+concurrency:
+  group: validate-${{ inputs.version }}
+  cancel-in-progress: true
+
+env:
+  ODIN_RELEASE: dev-2026-12
 
 jobs:
   validate:
-    if: contains(github.event.pull_request.labels.*.name, 'clap-update')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Checkout
+      - name: Checkout main
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      # Lay the generated bindings over main's checkout. Files only present on
+      # main (test/, workflows) stay, which is the layout the tests expect.
+      - name: Overlay bindings from the PR branch
+        id: overlay
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$VERSION' is not a plain X.Y.Z version"
+            exit 1
+          fi
+
+          git fetch origin "clap-update/$VERSION"
+          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git checkout FETCH_HEAD -- .
+
+      - name: Find pull request
+        id: pr
+        run: |
+          set -euo pipefail
+
+          number="$(
+            gh pr list --head "clap-update/$VERSION" --base trunk --state open \
+              --json number --jq '.[0].number // empty'
+          )"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
       - name: Setup Odin
         uses: laytan/setup-odin@v2
         with:
-          release: latest
+          release: ${{ env.ODIN_RELEASE }}
 
       - name: Build test plugin
         run: |
@@ -38,20 +80,24 @@ jobs:
           cp target/release/clap-validator ../bin/clap-validator
 
       - name: Run clap-validator
+        id: validate
         run: |
           ./bin/clap-validator validate ./build/test.clap --json \
           > validation-report.json || echo "validator_failed=true" >> "$GITHUB_OUTPUT"
 
       - name: Comment
-        if: always() && github.event_name == 'pull_request'
+        if: always() && steps.pr.outputs.number != ''
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require("fs");
 
             let body;
-            if ('${{ steps.validate.outputs.validator_failed }}' === 'true' && !fs.existsSync("validation-report.json")) {
-              body = "## clap-validator report\n\nThe validator crashed before it could produce a report.";
+            if (!fs.existsSync("validation-report.json")) {
+              body = `## clap-validator report\n\nNo report was produced. A build step or the validator itself failed, see the [run logs](${process.env.RUN_URL}).`;
             } else {
               const report = fs.readFileSync("validation-report.json", "utf-8");
               const reportData = JSON.parse(report);
@@ -62,10 +108,10 @@ jobs:
                 const entry = lib ?? inst;
                 return {
                   name: entry.test,
-              path: entry.path,
-              pluginId: inst ? inst.plugin_id : null,
-              code: result.status.code,
-              details: result.status.details,
+                  path: entry.path,
+                  pluginId: inst ? inst.plugin_id : null,
+                  code: result.status.code,
+                  details: result.status.details,
                 };
               };
 
@@ -79,8 +125,8 @@ jobs:
 
               const formatTest = (t) => {
                 const label = t.pluginId ? `${t.name} (${t.pluginId})` : t.name;
-              const detail = t.details ? `\n  - ${t.details}` : "";
-              return `- \`${t.path}\` — ${label}${detail}`;
+                const detail = t.details ? `\n  - ${t.details}` : "";
+                return `- \`${t.path}\` — ${label}${detail}`;
               };
 
               const sections = [];
@@ -91,13 +137,13 @@ jobs:
 
               if (skippedTests.length > 0) {
                 sections.push(
-                `<details>\n<summary>Skipped (${skippedTests.length})</summary>\n\n${skippedTests.map(formatTest).join("\n")}\n\n</details>`
+                  `<details>\n<summary>Skipped (${skippedTests.length})</summary>\n\n${skippedTests.map(formatTest).join("\n")}\n\n</details>`
                 );
               }
 
               if (passedTests.length > 0) {
                 sections.push(
-                `<details>\n<summary>Passed (${passedTests.length})</summary>\n\n${passedTests.map(formatTest).join("\n")}\n\n</details>`
+                  `<details>\n<summary>Passed (${passedTests.length})</summary>\n\n${passedTests.map(formatTest).join("\n")}\n\n</details>`
                 );
               }
 
@@ -107,10 +153,11 @@ jobs:
               body = `## clap-validator report: ${status}\n\n${summary}\n\n${sections.join("\n\n")}`;
             }
 
+            const issue_number = Number(process.env.PR_NUMBER);
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: context.issue.number,
+              issue_number,
             });
             const existing = comments.find(c => c.body.includes("clap-validator report"));
             if (existing != null) {
@@ -124,7 +171,7 @@ jobs:
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                issue_number: context.issue.number,
+                issue_number,
                 body,
               });
             }
@@ -139,3 +186,24 @@ jobs:
         with:
           name: clap-validator
           path: validation-report.json
+          if-no-files-found: ignore
+
+      - name: Report status on the PR head
+        if: always() && steps.overlay.outputs.sha != ''
+        uses: actions/github-script@v7
+        env:
+          SHA: ${{ steps.overlay.outputs.sha }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const ok = process.env.JOB_STATUS === "success";
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.SHA,
+              state: ok ? "success" : "failure",
+              context: "clap-validator",
+              description: ok ? "clap-validator passed" : "clap-validator failed",
+              target_url: process.env.RUN_URL,
+            });

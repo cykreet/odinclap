@@ -6,156 +6,163 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: sync-clap
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: free-audio/clap
+  ODIN_RELEASE: dev-2026-12
+  BINDGEN_REF: main
 
 jobs:
-  sync:
-    runs-on: ubuntu-latest
-
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      next: ${{ steps.plan.outputs.next }}
+      prev: ${{ steps.plan.outputs.prev }}
+      pending: ${{ steps.plan.outputs.pending }}
+      should_generate: ${{ steps.plan.outputs.should_generate }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Get latest CLAP version
-        id: latest
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          latest_tag="$(
-            curl -fsSL \
-              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-              "https://api.github.com/repos/free-audio/clap/tags?per_page=100" |
-              jq -r '.[].name' |
-              grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
-              sort -V |
-              tail -n1
-          )"
-
-          if [[ -z "$latest_tag" ]]; then
-            echo "Could not determine latest CLAP version" >&2
-            exit 1
-          fi
-
-          echo "Latest CLAP version: $latest_tag"
-          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
-
-      # compare the latest clap tag with the latest tag local to this repo,
-      # if they don't match, we assume there's a new version to pull.
-      # it probably isn't ideal to only get the latest version on each workflow run
-      # but clap releases are usually a few weeks apart, so we *shouldn't* miss any
-      # - name: Check tracked version
-      #   id: version
-      #   shell: bash
-      #   run: |
-      #     set -euo pipefail
-
-      #     latest_local_tag="$(
-      #       curl -fsSL \
-      #         -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-      #         "https://api.github.com/repos/cykreet/odinclap/tags?per_page=100" |
-      #         jq -r '.[].name' |
-      #         grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
-      #         sort -V |
-      #         tail -n1
-      #     )"
-
-      #     if [[ -z "$latest_local_tag" ]]; then
-      #       echo "Could not determine latest local repo tag" >&2
-      #       exit 1
-      #     fi
-
-      #     latest="${{ steps.latest.outputs.tag }}"
-
-      #     echo "Tracked: $latest_local_tag"
-      #     echo "Latest:  $latest"
-
-      #     if [[ "$latest_local_tag" == "$latest" ]]; then
-      #       echo "up_to_date=true" >> "$GITHUB_OUTPUT"
-      #     else
-      #       echo "up_to_date=false" >> "$GITHUB_OUTPUT"
-      #     fi
-
-      - name: Check existing branches
-        id: branches
-        # if: steps.version.outputs.up_to_date == 'false'
+      - name: Decide what to do
+        id: plan
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.latest.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
-          # matching-refs does a prefix match, so `1.2.11` also returns
-          # `1.2.11-candidate` (and unfortunately `1.2.110`), which is why
-          # we filter again below for an exact match or `<version>-*`
-          existing="$(
-            curl -fsSL \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/cykreet/odinclap/git/matching-refs/heads/${VERSION}?per_page=100" |
-              jq -r --arg v "$VERSION" '
-                .[].ref
-                | ltrimstr("refs/heads/")
-                | select(. == $v or startswith($v + "-"))
-              '
+          re='^[0-9]+\.[0-9]+\.[0-9]+$'
+
+          upstream="$(
+            gh api --paginate "repos/$UPSTREAM_REPO/tags" --jq '.[].name' |
+              { grep -E "$re" || true; } |
+              sort -uV
           )"
 
-          if [[ -n "$existing" ]]; then
-            echo "Branch(es) already exist for $VERSION, skipping:"
-            echo "$existing"
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No existing branch for $VERSION"
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if [[ -z "$upstream" ]]; then
+            echo "Could not determine upstream CLAP versions" >&2
+            exit 1
           fi
 
+          # Tags in this repo are the source of truth for what has been released.
+          prev="$(git tag -l | { grep -E "$re" || true; } | sort -V | tail -n1)"
+
+          # Versions already merged into `trunk` but not yet tagged
+          # (e.g. the release job wasn't run after the merge).
+          pending=""
+          if git rev-parse -q --verify refs/remotes/origin/trunk >/dev/null; then
+            tracked="$(git show origin/trunk:TRACKED_VERSION 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -n "$tracked" ]] && ! git rev-parse -q --verify "refs/tags/$tracked" >/dev/null; then
+              pending="$tracked"
+            fi
+          fi
+
+          # Next version = first upstream version after the latest tag, so a
+          # missed release never produces a diff spanning several versions.
+          # With no tags at all, bootstrap from the latest upstream version.
+          if [[ -z "$prev" ]]; then
+            next="$(tail -n1 <<<"$upstream")"
+          else
+            next="$(
+              { echo "$prev"; echo "$upstream"; } |
+                sort -uV |
+                awk -v cur="$prev" 'found { print; exit } $0 == cur { found = 1 }'
+            )"
+          fi
+
+          open_prs="$(
+            gh pr list --base trunk --state open --json headRefName \
+              --jq '[.[] | select(.headRefName | startswith("clap-update/"))] | length'
+          )"
+
+          should_generate=false
+          if [[ -n "$pending" ]]; then
+            echo "$pending is on trunk but untagged; tagging it first"
+          elif [[ -z "$next" ]]; then
+            echo "Already up to date (latest tag: ${prev:-none})"
+          elif [[ "$open_prs" != "0" ]]; then
+            echo "A clap-update PR is already open; not starting $next"
+          else
+            should_generate=true
+            echo "Next version: $next (previous: ${prev:-none})"
+          fi
+
+          {
+            echo "next=$next"
+            echo "prev=$prev"
+            echo "pending=$pending"
+            echo "should_generate=$should_generate"
+          } >> "$GITHUB_OUTPUT"
+
+  # Safety net: if a merged version was never tagged, tag it.
+  release-pending:
+    needs: plan
+    if: needs.plan.outputs.pending != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.pending }}
+
+  generate:
+    needs: plan
+    if: needs.plan.outputs.should_generate == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      NEXT: ${{ needs.plan.outputs.next }}
+      PREV: ${{ needs.plan.outputs.prev }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Checkout CLAP headers
-        if: steps.branches.outputs.exists == 'false'
         uses: actions/checkout@v7
         with:
-          repository: free-audio/clap
-          ref: ${{ steps.latest.outputs.tag }}
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.plan.outputs.next }}
+          fetch-depth: 0
           sparse-checkout: |
             include/clap
           sparse-checkout-cone-mode: false
           path: clap
 
       - name: Setup Odin
-        if: steps.branches.outputs.exists == 'false'
         uses: laytan/setup-odin@v2
         with:
-          release: latest
+          release: ${{ env.ODIN_RELEASE }}
 
       - name: Install libclang
-        if: steps.branches.outputs.exists == 'false'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
-
-      - name: Configure libclang
-        if: steps.branches.outputs.exists == 'false'
         run: |
-          sudo ln -s libclang-18.so.1 /lib/x86_64-linux-gnu/libclang.so
-        working-directory: /lib/x86_64-linux-gnu
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libclang-18-dev
+          sudo ln -sf libclang-18.so.1 /lib/x86_64-linux-gnu/libclang.so
 
       - name: Build odin-c-bindgen
-        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
+          src="$RUNNER_TEMP/odin-c-bindgen"
+          git clone https://github.com/karl-zylinski/odin-c-bindgen.git "$src"
+          git -C "$src" checkout "$BINDGEN_REF"
+
           mkdir -p bin
-
-          git clone --depth 1 \
-            https://github.com/karl-zylinski/odin-c-bindgen.git \
-            odin-c-bindgen
-
-          cd odin-c-bindgen
-          odin build src -out:bindgen.bin
-          mv bindgen.bin ../bin/bindgen.bin
+          (cd "$src" && odin build src -out:bindgen.bin)
+          mv "$src/bindgen.bin" bin/bindgen.bin
 
       - name: Generate bindings
-        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
@@ -168,141 +175,151 @@ jobs:
           ./bin/bindgen.bin ./bindings/draft.bindgen.sjson
 
       - name: Prepare generated output
-        if: steps.branches.outputs.exists == 'false'
         run: |
           set -euo pipefail
 
-          rm -rf /tmp/clap-output
-          mkdir -p /tmp/clap-output
+          out="$RUNNER_TEMP/out"
+          rm -rf "$out"
+          mkdir -p "$out/dist"
 
-          find . -maxdepth 1 -name '*.odin' -exec cp {} /tmp/clap-output/ \;
-          cp -r ext /tmp/clap-output/ext
-          cp README.md /tmp/clap-output/README.md
+          find . -maxdepth 1 -name '*.odin' -exec cp {} "$out/dist/" \;
+          cp -r ext "$out/dist/ext"
+          cp README.md "$out/dist/README.md"
 
-          echo "${{ steps.latest.outputs.tag }}" > /tmp/clap-output/TRACKED_VERSION
+          # Also guarantees every version produces a non-empty commit, and is
+          # what release.yml checks before tagging.
+          echo "$NEXT" > "$out/dist/TRACKED_VERSION"
 
-      - name: Find previous version branch
-        id: previous
-        if: steps.branches.outputs.existing == 'false'
+      - name: Build PR description
+        run: |
+          set -euo pipefail
+
+          out="$RUNNER_TEMP/out"
+
+          {
+            echo "Generated by the Sync CLAP workflow."
+            echo
+            echo "- CLAP release: https://github.com/$UPSTREAM_REPO/trunk/tag/$NEXT"
+            if [[ -n "$PREV" ]]; then
+              echo "- Upstream changes: https://github.com/$UPSTREAM_REPO/compare/$PREV...$NEXT"
+              # echo "- Previous bindings: $PREV"
+            fi
+          } > "$out/pr-body.md"
+
+#           if [[ -n "$PREV" ]]; then
+#             git -C clap diff --stat "$PREV" "$NEXT" -- include/clap > "$RUNNER_TEMP/stat.txt" || true
+#             if [[ -s "$RUNNER_TEMP/stat.txt" ]]; then
+#               {
+#                 echo
+#                 echo "<details><summary>CLAP header diffstat ($PREV to $NEXT)</summary>"
+#                 echo
+#                 echo '```'
+#                 head -n 80 "$RUNNER_TEMP/stat.txt"
+#                 echo '```'
+#                 echo
+#                 echo "</details>"
+#               } >> "$out/pr-body.md"
+#             fi
+#           fi
+
+      - name: Upload generated output
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  open-pr:
+    needs: [plan, generate]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write # to dispatch validate.yml
+      contents: write
+      pull-requests: write
+    env:
+      NEXT: ${{ needs.plan.outputs.next }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download generated output
+        uses: actions/download-artifact@v4
+        with:
+          name: bindings
+          path: ${{ runner.temp }}/out
+
+      - name: Create update branch on top of trunk
         shell: bash
         run: |
           set -euo pipefail
 
-          tag="${{ steps.latest.outputs.tag }}"
-          previous="$(
-            { git ls-remote --heads origin | sed 's|.*refs/heads/||'; echo "$tag"; } \
-              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -uV \
-              | awk -v tag="$tag" '$0 == tag { exit } { prev = $0 } END { print prev }' \
-              || true
-          )"
-
-          echo "Previous version branch: ${previous:-<none>}"
-          echo "branch=$previous" >> "$GITHUB_OUTPUT"
-
-      - name: Create version branch
-        if: steps.branches.outputs.exists == 'false'
-        shell: bash
-        env:
-          PREVIOUS: ${{ steps.previous.outputs.branch }}
-        run: |
-          set -euo pipefail
-
-          tag="${{ steps.latest.outputs.tag }}"
+          branch="clap-update/$NEXT"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          if git ls-remote --exit-code --heads origin "$tag" >/dev/null 2>&1; then
-            echo "Branch $tag already exists"
-            exit 0
+          if ! git rev-parse -q --verify refs/remotes/origin/trunk >/dev/null; then
+            echo "No trunk branch yet; bootstrapping it"
+            git checkout --orphan trunk
+            git rm -rf --quiet . || true
+            git clean -ffdx
+            git commit --allow-empty -m "Initialise trunk"
+            git push origin trunk
+            git fetch origin trunk
           fi
 
-          if [ -n "$PREVIOUS" ]; then
-            echo "Creating $tag from $PREVIOUS"
-            git fetch origin "+refs/heads/$PREVIOUS:refs/remotes/origin/$PREVIOUS"
+          # Base the PR on the exact previous release so the diff is only
+          # <previous version> -> $NEXT.
+          git checkout -f -B "$branch" origin/trunk
+          git clean -ffdx
 
-            # -f: untracked bindgen output in the workspace would otherwise block checkout
-            git checkout -f -B "$tag" "origin/$PREVIOUS"
-            git clean -ffdx
-
-            # Keep workflows/tests current with main
-            git rm -rf --ignore-unmatch -q .github test
-            git checkout main -- .github test
-            if ! git diff --cached --quiet; then
-              git commit -m "Sync .github and test from main for $tag"
-            fi
-          else
-            echo "No previous version branch found; starting a new orphan branch"
-            git checkout --orphan "$tag"
-            git rm -rf . 2>/dev/null || true
-            git clean -ffdx
-
-            git checkout main -- .github test
-            git commit -m "Initialize CLAP $tag"
-          fi
-
-          git push origin "$tag"
-
-      - name: Create candidate branch
-        if: steps.branches.outputs.exists == 'false'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          tag="${{ steps.latest.outputs.tag }}"
-          candidate="${tag}-candidate"
-
-          git fetch origin "$tag"
-
-          git checkout -B "$candidate" "origin/$tag"
-
-          find . -mindepth 1 -maxdepth 1 \
-            ! -name '.git' \
-            ! -name '.github' \
-            ! -name 'test' \
-            -exec rm -rf {} +
-
-          cp -r /tmp/clap-output/. .
+          # Replace the whole tree so removed upstream files show up as deletions.
+          git rm -rf --ignore-unmatch --quiet .
+          cp -r "$RUNNER_TEMP/out/dist/." .
 
           git add -A
-          git commit -m "Update bindings to CLAP $tag"
+          git commit -m "Update bindings to CLAP $NEXT"
 
-          git push --force origin "$candidate"
+          # A re-run (or a previously closed PR) just refreshes the branch.
+          git push --force origin "$branch"
 
       - name: Create pull request
-        if: steps.branches.outputs.exists == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
 
-          tag="${{ steps.latest.outputs.tag }}"
-          candidate="${tag}-candidate"
+          branch="clap-update/$NEXT"
 
-          if gh pr list \
-            --head "$candidate" \
-            --base "$tag" \
-            --state open \
-            --json number \
-            --jq 'length' |
-            grep -q '^1$'; then
+          gh label create clap-update \
+            --description "Automated CLAP binding update" \
+            --color 0E8A16 \
+            --force
 
-            echo "PR already exists"
+          existing="$(
+            gh pr list --head "$branch" --base trunk --state open \
+              --json number --jq 'length'
+          )"
+          if [[ "$existing" != "0" ]]; then
+            echo "PR already exists; branch was refreshed"
             exit 0
           fi
 
           gh pr create \
-            --base "$tag" \
-            --head "$candidate" \
-            --title "Update CLAP bindings $tag" \
+            --base trunk \
+            --head "$branch" \
+            --title "Update CLAP bindings $NEXT" \
             --label clap-update \
-            --body "$(cat <<EOF
-          Generated by the Sync CLAP workflow.
+            --body-file "$RUNNER_TEMP/out/pr-body.md"
 
-          Derived from:
-          https://github.com/free-audio/clap/releases/tag/$tag
+      # Runs on re-runs too, so a refreshed branch gets re-validated.
+      - name: Dispatch validation
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          EOF
-          )"
+          gh workflow run validate.yml --ref "$GITHUB_REF_NAME" -f version="$NEXT"
